@@ -7,6 +7,12 @@ on:
         description: Full commit SHA from the private SuperStarNetwork repository
         required: true
         type: string
+      architecture:
+        description: macOS architecture to build
+        required: true
+        type: choice
+        default: both
+        options: [both, arm64, amd64]
 
 permissions:
   contents: read
@@ -17,18 +23,15 @@ concurrency:
 
 jobs:
   build:
+    name: build (${{ matrix.arch == 'amd64' && 'macos-15-intel' || 'macos-15' }}, ${{ matrix.arch }})
     if: github.ref == 'refs/heads/main' && github.actor == github.repository_owner
     environment: macos-private-source
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - runner: macos-15
-            arch: arm64
-          - runner: macos-15-intel
-            arch: amd64
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 27
+        arch: ${{ fromJSON(inputs.architecture == 'both' && '["arm64","amd64"]' || format('["{0}"]', inputs.architecture)) }}
+    runs-on: ${{ matrix.arch == 'amd64' && 'macos-15-intel' || 'macos-15' }}
+    timeout-minutes: 35
     steps:
       - name: Check out the private source snapshot
         shell: bash
@@ -77,7 +80,22 @@ jobs:
         working-directory: source
         env:
           RUSTUP_TOOLCHAIN: stable
-        run: npm run tauri -- build --bundles app,dmg > "$SSN_LOGS/build" 2>&1
+          CARGO_PROFILE_RELEASE_LTO: ${{ matrix.arch == 'amd64' && 'false' || 'thin' }}
+        run: |
+          {
+            set -euo pipefail
+            npm run tauri -- build --bundles app
+            bundle=src-tauri/target/release/bundle
+            app="$bundle/macos/SuperStarNetwork.app"
+            version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")
+            [[ $version =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ]]
+            staging=$(mktemp -d "$RUNNER_TEMP/ssn-dmg.XXXXXX")
+            ditto "$app" "$staging/SuperStarNetwork.app"
+            ln -s /Applications "$staging/Applications"
+            mkdir -p "$bundle/dmg"
+            hdiutil create -format UDZO -srcfolder "$staging" -volname SuperStarNetwork \
+              "$bundle/dmg/SuperStarNetwork_${version}_${{ matrix.arch }}.dmg"
+          } > "$SSN_LOGS/build" 2>&1
       - name: Verify packaged utun
         working-directory: source
         run: |
