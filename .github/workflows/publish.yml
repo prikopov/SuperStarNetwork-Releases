@@ -1,4 +1,4 @@
-name: Publish Windows installer
+name: Publish multiplatform downloads
 on:
   push:
     branches: [incoming]
@@ -35,13 +35,38 @@ jobs:
           assets=("package/$name" "package/$name.sig" package/latest.json)
           if test -s package/xray-source.patch; then assets+=(package/xray-source.patch); fi
           if gh release view "$tag" --json isDraft --jq 'select(.isDraft == false)' | grep -q .; then exit 0; fi
+          previous=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name')
+          downloads=$(mktemp -d)
+          patterns=(
+            'SuperStarNetwork-Android-*-arm64.apk'
+            'SuperStarNetwork-Android-*-x86_64.apk'
+            'SuperStarNetwork_*_amd64.deb'
+            'SuperStarNetwork_*_amd64.AppImage'
+            'SuperStarNetwork_*_macos-arm64.dmg'
+            'SuperStarNetwork_*_macos-x64.dmg'
+          )
+          download_args=()
+          for pattern in "${patterns[@]}"; do download_args+=(--pattern "$pattern"); done
+          gh release download "$previous" --dir "$downloads" "${download_args[@]}"
+          shopt -s nullglob
+          for pattern in "${patterns[@]}"; do
+            matches=("$downloads"/$pattern)
+            if test "${#matches[@]}" -ne 1; then
+              printf 'Expected one asset matching %s in %s\n' "$pattern" "$previous" >&2
+              exit 1
+            fi
+            test -s "${matches[0]}"
+            assets+=("${matches[0]}")
+          done
+          notes=$'Windows x64 · NSIS\n\nAndroid · ARM64 и x86_64\n\nLinux x86_64 и macOS 15+ · экспериментальные сборки'
           if gh release view "$tag" >/dev/null 2>&1; then
             gh release upload "$tag" "${assets[@]}" --clobber
           else
             gh release create "$tag" --target main --draft --title "SuperStarNetwork $version" \
-              --notes "Windows x64 · NSIS" "${assets[@]}"
+              --notes "$notes" "${assets[@]}"
           fi
-          newest=$(gh release list --exclude-drafts --exclude-pre-releases --json tagName --jq '.[].tagName' |
+          newest=$(gh release list --exclude-drafts --exclude-pre-releases --limit 100 --json tagName \
+            --jq '.[].tagName | select(test("^v[0-9]+[.][0-9]+[.][0-9]+$"))' |
             { cat; echo "$tag"; } | sort -V | tail -n 1)
           latest=false
           if test "$newest" = "$tag"; then latest=true; fi
