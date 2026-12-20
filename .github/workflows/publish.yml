@@ -42,9 +42,20 @@ jobs:
             'SuperStarNetwork-Android-*-x86_64.apk'
             'SuperStarNetwork_*_amd64.deb'
             'SuperStarNetwork_*_amd64.AppImage'
-            'SuperStarNetwork_*_macos-arm64.dmg'
-            'SuperStarNetwork_*_macos-x64.dmg'
           )
+          previous_assets=$(gh release view "$previous" --json assets --jq '.assets[].name')
+          if grep -Fxq 'SuperStarNetwork-macOS-arm64.pkg' <<< "$previous_assets"; then
+            patterns+=(
+              'superstar-network-*-x86_64.pkg.tar.zst'
+              'SuperStarNetwork-macOS-arm64.pkg'
+              'SuperStarNetwork-macOS-amd64.pkg'
+            )
+          else
+            patterns+=(
+              'SuperStarNetwork_*_macos-arm64.dmg'
+              'SuperStarNetwork_*_macos-x64.dmg'
+            )
+          fi
           download_args=()
           for pattern in "${patterns[@]}"; do download_args+=(--pattern "$pattern"); done
           gh release download "$previous" --dir "$downloads" "${download_args[@]}"
