@@ -22,20 +22,22 @@ permissions:
   contents: read
 
 concurrency:
-  group: macos-prerelease-build
+  group: macos-prerelease-build-${{ inputs.architecture }}
   cancel-in-progress: false
 
 jobs:
   build:
-    name: build (${{ matrix.arch == 'amd64' && 'macos-15-intel' || 'macos-15' }}, ${{ matrix.arch }})
+    name: build (${{ matrix.arch == 'amd64' && 'macos-15-intel' || 'macos-26' }}, ${{ matrix.arch }})
     if: github.ref == 'refs/heads/main' && github.actor == github.repository_owner
     environment: macos-private-source
     strategy:
       fail-fast: false
       matrix:
         arch: ${{ fromJSON(inputs.architecture == 'both' && '["arm64","amd64"]' || format('["{0}"]', inputs.architecture)) }}
-    runs-on: ${{ matrix.arch == 'amd64' && 'macos-15-intel' || 'macos-15' }}
-    timeout-minutes: 35
+    runs-on: ${{ matrix.arch == 'amd64' && 'macos-15-intel' || 'macos-26' }}
+    timeout-minutes: 55
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '15.0'
     steps:
       - name: Check out the private source snapshot
         shell: bash
@@ -57,7 +59,9 @@ jobs:
           export GIT_SSH_COMMAND="ssh -i \"$key\" -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=\"$hosts\""
           git init --quiet source > "$logs/source" 2>&1
           git -C source fetch --no-tags --depth=1 git@github.com:prikopov/SuperStarNetwork.git "$SOURCE_COMMIT" >> "$logs/source" 2>&1
-          git -C source checkout --quiet --detach FETCH_HEAD >> "$logs/source" 2>&1
+          # Keep the key, logs and checkout root private. Files copied into
+          # the root-owned app must still be readable by the desktop user.
+          (umask 022; git -C source checkout --quiet --detach FETCH_HEAD) >> "$logs/source" 2>&1
           [[ $(git -C source rev-parse HEAD) == "$SOURCE_COMMIT" ]]
       - uses: actions/setup-node@v6
         with:
@@ -116,6 +120,8 @@ jobs:
               sudo chmod 644 "$policy"
             fi
             sudo installer -verboseR -pkg "SuperStarNetwork-macOS-$ARCH.pkg" -target /
+            ls -leR /Applications/SuperStarNetwork.app
+            test -z "$(find /Applications/SuperStarNetwork.app -type f ! -perm -004 -print)"
             bash -x scripts/smoke-macos.sh /Applications/SuperStarNetwork.app
           } > "$SSN_LOGS/smoke" 2>&1
       - name: Seal installation diagnostics for the release operator
