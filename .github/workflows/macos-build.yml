@@ -1,4 +1,4 @@
-name: Build macOS prerelease
+name: Build macOS release packages
 
 on:
   workflow_dispatch:
@@ -73,57 +73,61 @@ jobs:
             rustup update stable --no-self-update
             npm ci
             npm run check
+            npm test
             npm run build
             cargo +stable test --locked --manifest-path src-tauri/Cargo.toml
           } > "$SSN_LOGS/check" 2>&1
-      - name: Build the disk image
+      - name: Build and verify the service installer
         working-directory: source
         env:
           RUSTUP_TOOLCHAIN: stable
-          CARGO_PROFILE_RELEASE_LTO: ${{ matrix.arch == 'amd64' && 'false' || 'thin' }}
+          ARCH: ${{ matrix.arch }}
         run: |
           {
             set -euo pipefail
             npm run tauri -- build --bundles app
-            bundle=src-tauri/target/release/bundle
-            app="$bundle/macos/SuperStarNetwork.app"
-            version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")
-            [[ $version =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ]]
-            staging=$(mktemp -d "$RUNNER_TEMP/ssn-dmg.XXXXXX")
-            ditto "$app" "$staging/SuperStarNetwork.app"
-            ln -s /Applications "$staging/Applications"
-            mkdir -p "$bundle/dmg"
-            hdiutil create -format UDZO -srcfolder "$staging" -volname SuperStarNetwork \
-              "$bundle/dmg/SuperStarNetwork_${version}_${{ matrix.arch }}.dmg"
+            app=src-tauri/target/release/bundle/macos/SuperStarNetwork.app
+            pkg="SuperStarNetwork-macOS-$ARCH.pkg"
+            version=$(node -p "require('./package.json').version")
+            test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")" = "$version"
+            native=$ARCH
+            if [[ "$native" = amd64 ]]; then native=x86_64; fi
+            test "$(lipo -archs "$app/Contents/MacOS/superstar-network")" = "$native"
+            bash scripts/package-macos.sh "$app" "$pkg"
+            pkgutil --payload-files "$pkg" | grep 'Library/PrivilegedHelperTools/network.superstar.vpn.helper$'
           } > "$SSN_LOGS/build" 2>&1
-      - name: Verify packaged utun
+          shasum -a 256 "$pkg"
+      - name: Install package and verify utun
         working-directory: source
+        env:
+          ARCH: ${{ matrix.arch }}
         run: |
           {
-            hdiutil verify src-tauri/target/release/bundle/dmg/*.dmg
-            bash scripts/smoke-macos.sh src-tauri/target/release/bundle/macos/SuperStarNetwork.app
+            set -euo pipefail
+            if [ "$(stat -f %u /dev/console)" -eq 0 ]; then
+              sudo install -d -o root -g wheel /Library/PrivilegedHelperTools
+              policy=/Library/PrivilegedHelperTools/network.superstar.vpn.uid
+              id -u | sudo tee "$policy" >/dev/null
+              sudo chown root:wheel "$policy"
+              sudo chmod 644 "$policy"
+            fi
+            sudo installer -pkg "SuperStarNetwork-macOS-$ARCH.pkg" -target /
+            bash scripts/smoke-macos.sh /Applications/SuperStarNetwork.app
           } > "$SSN_LOGS/smoke" 2>&1
-      - name: Upload the verified image
+      - name: Upload the verified package
         uses: actions/upload-artifact@v6
         with:
           name: superstar-network-macos-${{ matrix.arch }}
-          path: source/src-tauri/target/release/bundle/dmg/*.dmg
+          path: source/SuperStarNetwork-macOS-${{ matrix.arch }}.pkg
           if-no-files-found: error
           retention-days: 3
-      - name: Encrypt diagnostics
+      - name: Report build stage on failure
         if: failure() && env.SSN_LOGS != ''
-        env:
-          DIAGNOSTIC_KEY: ${{ secrets.DIAGNOSTIC_KEY }}
+        shell: bash
         run: |
-          test -n "$DIAGNOSTIC_KEY"
-          tar -C "$SSN_LOGS" -czf "$RUNNER_TEMP/diagnostics.tgz" .
-          openssl enc -aes-256-cbc -pbkdf2 -salt -iter 250000 -pass env:DIAGNOSTIC_KEY \
-            -in "$RUNNER_TEMP/diagnostics.tgz" -out "$RUNNER_TEMP/diagnostics.enc"
-      - name: Upload encrypted diagnostics
-        if: failure() && env.SSN_LOGS != ''
-        uses: actions/upload-artifact@v6
-        with:
-          name: macos-diagnostics-${{ matrix.arch }}
-          path: ${{ runner.temp }}/diagnostics.enc
-          if-no-files-found: ignore
-          retention-days: 1
+          for stage in source xray check build smoke; do
+            if [[ -f "$SSN_LOGS/$stage" ]]; then
+              echo "$stage started"
+              grep -Eo 'error\[E[0-9]{4}\]|npm error code [A-Z_]+|exit status [0-9]+' "$SSN_LOGS/$stage" | sort -u | head -10 || true
+            fi
+          done
