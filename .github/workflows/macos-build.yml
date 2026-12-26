@@ -13,6 +13,10 @@ on:
         type: choice
         default: both
         options: [both, arm64, amd64]
+      diagnostic_cert:
+        description: Optional base64 PEM public certificate to encrypt failed installation diagnostics
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -111,9 +115,37 @@ jobs:
               sudo chown root:wheel "$policy"
               sudo chmod 644 "$policy"
             fi
-            sudo installer -pkg "SuperStarNetwork-macOS-$ARCH.pkg" -target /
-            bash scripts/smoke-macos.sh /Applications/SuperStarNetwork.app
+            sudo installer -verboseR -pkg "SuperStarNetwork-macOS-$ARCH.pkg" -target /
+            bash -x scripts/smoke-macos.sh /Applications/SuperStarNetwork.app
           } > "$SSN_LOGS/smoke" 2>&1
+      - name: Seal installation diagnostics for the release operator
+        id: diagnostics
+        if: failure() && inputs.diagnostic_cert != '' && env.SSN_LOGS != ''
+        shell: bash
+        env:
+          DIAGNOSTIC_CERT: ${{ inputs.diagnostic_cert }}
+        run: |
+          set -euo pipefail
+          test -f "$SSN_LOGS/smoke" || exit 0
+          umask 077
+          printf '%s' "$DIAGNOSTIC_CERT" | /usr/bin/base64 -D > "$SSN_LOGS/recipient.pem"
+          {
+            id
+            stat -f '%u %N' /dev/console
+            sudo launchctl print system/network.superstar.vpn.tun || true
+            sudo grep -iE 'superstar|postinstall' /var/log/install.log | tail -60 || true
+          } >> "$SSN_LOGS/smoke" 2>&1
+          openssl smime -encrypt -binary -aes256 -in "$SSN_LOGS/smoke" -outform DER \
+            -out "$SSN_LOGS/install.p7m" "$SSN_LOGS/recipient.pem"
+          echo 'sealed=true' >> "$GITHUB_OUTPUT"
+      - name: Upload encrypted diagnostics
+        if: failure() && steps.diagnostics.outputs.sealed == 'true'
+        uses: actions/upload-artifact@v6
+        with:
+          name: macos-install-${{ matrix.arch }}-encrypted
+          path: ${{ env.SSN_LOGS }}/install.p7m
+          if-no-files-found: error
+          retention-days: 1
       - name: Upload the verified package
         uses: actions/upload-artifact@v6
         with:
