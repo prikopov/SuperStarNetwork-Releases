@@ -13,6 +13,12 @@ on:
         type: choice
         default: both
         options: [both, arm64, amd64]
+      apple_silicon_runner:
+        description: Apple Silicon runner image
+        required: false
+        type: choice
+        default: macos-26
+        options: [macos-26, macos-15]
       diagnostic_cert:
         description: Optional base64 PEM public certificate to encrypt failed installation diagnostics
         required: false
@@ -27,14 +33,14 @@ concurrency:
 
 jobs:
   build:
-    name: build (${{ matrix.arch == 'amd64' && 'macos-15-intel' || 'macos-26' }}, ${{ matrix.arch }})
+    name: build (${{ matrix.arch == 'amd64' && 'macos-15-intel' || inputs.apple_silicon_runner == 'macos-15' && 'macos-15' || 'macos-26' }}, ${{ matrix.arch }})
     if: github.ref == 'refs/heads/main' && github.actor == github.repository_owner
     environment: macos-private-source
     strategy:
       fail-fast: false
       matrix:
         arch: ${{ fromJSON(inputs.architecture == 'both' && '["arm64","amd64"]' || format('["{0}"]', inputs.architecture)) }}
-    runs-on: ${{ matrix.arch == 'amd64' && 'macos-15-intel' || 'macos-26' }}
+    runs-on: ${{ matrix.arch == 'amd64' && 'macos-15-intel' || inputs.apple_silicon_runner == 'macos-15' && 'macos-15' || 'macos-26' }}
     timeout-minutes: 55
     env:
       MACOSX_DEPLOYMENT_TARGET: '15.0'
