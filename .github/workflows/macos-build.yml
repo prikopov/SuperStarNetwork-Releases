@@ -18,7 +18,7 @@ on:
         required: false
         type: choice
         default: macos-26
-        options: [macos-26, macos-15]
+        options: [macos-26, macos-15, macos-15-intel-universal]
       diagnostic_cert:
         description: Optional base64 PEM public certificate to encrypt failed installation diagnostics
         required: false
@@ -28,22 +28,23 @@ permissions:
   contents: read
 
 concurrency:
-  group: macos-prerelease-build-${{ inputs.architecture }}
+  group: macos-prerelease-build-${{ inputs.architecture }}-${{ inputs.apple_silicon_runner == 'macos-15-intel-universal' && 'universal' || 'native' }}
   cancel-in-progress: false
 
 jobs:
   build:
-    name: build (${{ matrix.arch == 'amd64' && 'macos-15-intel' || inputs.apple_silicon_runner == 'macos-15' && 'macos-15' || 'macos-26' }}, ${{ matrix.arch }})
+    name: build (${{ (matrix.arch == 'amd64' || inputs.apple_silicon_runner == 'macos-15-intel-universal') && 'macos-15-intel' || inputs.apple_silicon_runner == 'macos-15' && 'macos-15' || 'macos-26' }}, ${{ matrix.arch }})
     if: github.ref == 'refs/heads/main' && github.actor == github.repository_owner
     environment: macos-private-source
     strategy:
       fail-fast: false
       matrix:
         arch: ${{ fromJSON(inputs.architecture == 'both' && '["arm64","amd64"]' || format('["{0}"]', inputs.architecture)) }}
-    runs-on: ${{ matrix.arch == 'amd64' && 'macos-15-intel' || inputs.apple_silicon_runner == 'macos-15' && 'macos-15' || 'macos-26' }}
-    timeout-minutes: 55
+    runs-on: ${{ (matrix.arch == 'amd64' || inputs.apple_silicon_runner == 'macos-15-intel-universal') && 'macos-15-intel' || inputs.apple_silicon_runner == 'macos-15' && 'macos-15' || 'macos-26' }}
+    timeout-minutes: 75
     env:
       MACOSX_DEPLOYMENT_TARGET: '15.0'
+      UNIVERSAL: ${{ matrix.arch == 'arm64' && inputs.apple_silicon_runner == 'macos-15-intel-universal' }}
     steps:
       - name: Check out the private source snapshot
         shell: bash
@@ -79,7 +80,41 @@ jobs:
           cache: false
       - name: Verify and build Xray
         working-directory: source
-        run: bash scripts/fetch-xray-macos.sh ${{ matrix.arch }} > "$SSN_LOGS/xray" 2>&1
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          {
+            set -euo pipefail
+            if [[ "$UNIVERSAL" == true ]]; then
+              # Run the engine tests natively. Compile the same tests for the other CPU.
+              test "$(uname -m)" = x86_64
+              bash scripts/fetch-xray-macos.sh amd64
+              engines=src-tauri/engine-macos
+              for file in xray tun-helper; do
+                cp "$engines/$file" "$RUNNER_TEMP/$file.x86_64"
+              done
+              bash -c '
+                go() {
+                  if [[ "$1" == test ]]; then
+                    shift
+                    command go test -c -o "$RUNNER_TEMP/arm64.test" "$@"
+                    lipo "$RUNNER_TEMP/arm64.test" -verify_arch arm64
+                  else
+                    command go "$@"
+                  fi
+                }
+                source "$0" "$@"
+              ' scripts/fetch-xray-macos.sh arm64
+              test -s "$RUNNER_TEMP/arm64.test"
+              for file in xray tun-helper; do
+                lipo -create "$RUNNER_TEMP/$file.x86_64" "$engines/$file" -output "$RUNNER_TEMP/$file.fat"
+                install -m755 "$RUNNER_TEMP/$file.fat" "$engines/$file"
+                codesign --force -s - "$engines/$file"
+              done
+            else
+              bash scripts/fetch-xray-macos.sh "$ARCH"
+            fi
+          } > "$SSN_LOGS/xray" 2>&1
       - name: Check the client
         working-directory: source
         run: |
@@ -99,14 +134,27 @@ jobs:
         run: |
           {
             set -euo pipefail
-            npm run tauri -- build --bundles app
-            app=src-tauri/target/release/bundle/macos/SuperStarNetwork.app
+            if [[ "$UNIVERSAL" == true ]]; then
+              rustup target add --toolchain stable aarch64-apple-darwin
+              npm run tauri -- build --bundles app --target universal-apple-darwin
+              app=src-tauri/target/universal-apple-darwin/release/bundle/macos/SuperStarNetwork.app
+            else
+              npm run tauri -- build --bundles app
+              app=src-tauri/target/release/bundle/macos/SuperStarNetwork.app
+            fi
             pkg="SuperStarNetwork-macOS-$ARCH.pkg"
             version=$(node -p "require('./package.json').version")
             test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")" = "$version"
             native=$ARCH
             if [[ "$native" = amd64 ]]; then native=x86_64; fi
-            test "$(lipo -archs "$app/Contents/MacOS/superstar-network")" = "$native"
+            if [[ "$UNIVERSAL" == true ]]; then
+              for file in "$app/Contents/MacOS/superstar-network" "$app/Contents/Resources/engine/"{xray,tun-helper}; do
+                lipo "$file" -verify_arch arm64 x86_64
+                codesign --verify --all-architectures --strict "$file"
+              done
+            else
+              test "$(lipo -archs "$app/Contents/MacOS/superstar-network")" = "$native"
+            fi
             bash scripts/package-macos.sh "$app" "$pkg"
             pkgutil --payload-files "$pkg" | grep 'Library/PrivilegedHelperTools/network.superstar.vpn.helper$'
           } > "$SSN_LOGS/build" 2>&1
