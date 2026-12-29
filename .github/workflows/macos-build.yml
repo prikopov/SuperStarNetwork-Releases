@@ -108,8 +108,18 @@ jobs:
               test -s "$RUNNER_TEMP/arm64.test"
               for file in xray tun-helper; do
                 lipo -create "$RUNNER_TEMP/$file.x86_64" "$engines/$file" -output "$RUNNER_TEMP/$file.fat"
+                lipo "$RUNNER_TEMP/$file.fat" -thin x86_64 -output "$RUNNER_TEMP/$file.verify-x64"
+                lipo "$RUNNER_TEMP/$file.fat" -thin arm64 -output "$RUNNER_TEMP/$file.verify-arm64"
+                cmp "$RUNNER_TEMP/$file.x86_64" "$RUNNER_TEMP/$file.verify-x64"
+                cmp "$engines/$file" "$RUNNER_TEMP/$file.verify-arm64"
                 install -m755 "$RUNNER_TEMP/$file.fat" "$engines/$file"
                 codesign --force -s - "$engines/$file"
+                codesign --verify --all-architectures --strict "$engines/$file"
+              done
+              # Each thin engine was checked against its own pin before lipo.
+              # Both client slices read the same signed Universal 2 file at runtime.
+              for cpu in amd64 arm64; do
+                shasum -a 256 "$engines/xray" | cut -d ' ' -f1 > "scripts/xray-macos-$cpu-sha256.txt"
               done
             else
               bash scripts/fetch-xray-macos.sh "$ARCH"
@@ -148,6 +158,7 @@ jobs:
             native=$ARCH
             if [[ "$native" = amd64 ]]; then native=x86_64; fi
             if [[ "$UNIVERSAL" == true ]]; then
+              cmp src-tauri/engine-macos/xray "$app/Contents/Resources/engine/xray"
               for file in "$app/Contents/MacOS/superstar-network" "$app/Contents/Resources/engine/"{xray,tun-helper}; do
                 lipo "$file" -verify_arch arm64 x86_64
                 codesign --verify --all-architectures --strict "$file"
@@ -220,6 +231,7 @@ jobs:
           for stage in source xray check build smoke; do
             if [[ -f "$SSN_LOGS/$stage" ]]; then
               echo "$stage started"
+              grep -Eo 'test result: (ok|FAILED)[.][ 0-9]+passed; [0-9]+ failed|Xray hash mismatch|No space left on device|invalid signature|not signed at all|is not a universal file|failed to bundle project' "$SSN_LOGS/$stage" | sort -u | head -10 || true
               grep -Eo 'error\[E[0-9]{4}\]|npm error code [A-Z_]+|exit status [0-9]+' "$SSN_LOGS/$stage" | sort -u | head -10 || true
             fi
           done
